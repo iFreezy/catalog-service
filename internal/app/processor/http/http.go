@@ -17,8 +17,6 @@ import (
 	"github.com/rs/zerolog/log"
 )
 
-// shutdownTimeout bounds how long the server may take to finish in-flight
-// requests once a shutdown has been requested.
 const shutdownTimeout = 5 * time.Second
 
 type httpProc struct {
@@ -81,9 +79,6 @@ func NewHttp(
 	return &httpProc{addr: cfg.Address, server: server}
 }
 
-// StartAsync opens the TCP listener and serves it in background, registering
-// the two-stage graceful shutdown: first the listener stops accepting new
-// connections, then the server drains in-flight requests within shutdownTimeout.
 func (p *httpProc) StartAsync(ctx context.Context, wg *sync.WaitGroup) {
 	var lc net.ListenConfig
 
@@ -106,8 +101,6 @@ func (p *httpProc) StartAsync(ctx context.Context, wg *sync.WaitGroup) {
 	))
 }
 
-// serve runs the HTTP server and blocks the current goroutine until the
-// listener is closed.
 func (p *httpProc) serve(l net.Listener) {
-	_ = p.server.Serve(l) // blocks the goroutine
+	_ = p.server.Serve(l)
 }

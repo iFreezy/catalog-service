@@ -12,9 +12,12 @@ import (
 	"github.com/iFreezy/catalog-service/internal/app/config"
 	rhandler "github.com/iFreezy/catalog-service/internal/app/handler"
 	hcategory "github.com/iFreezy/catalog-service/internal/app/handler/category"
+	ghcatalogv1 "github.com/iFreezy/catalog-service/internal/app/handler/grpc/catalog/v1"
 	rhealth "github.com/iFreezy/catalog-service/internal/app/handler/health"
 	hproduct "github.com/iFreezy/catalog-service/internal/app/handler/product"
 	"github.com/iFreezy/catalog-service/internal/app/processor"
+	pgateway "github.com/iFreezy/catalog-service/internal/app/processor/gateway"
+	pgrpc "github.com/iFreezy/catalog-service/internal/app/processor/grpc"
 	rprocessor "github.com/iFreezy/catalog-service/internal/app/processor/http"
 	pprocessor "github.com/iFreezy/catalog-service/internal/app/processor/other"
 	"github.com/iFreezy/catalog-service/internal/app/repository"
@@ -24,17 +27,13 @@ import (
 	"github.com/iFreezy/catalog-service/internal/app/service"
 	scategory "github.com/iFreezy/catalog-service/internal/app/service/category"
 	sproduct "github.com/iFreezy/catalog-service/internal/app/service/product"
+	catalogv1 "github.com/iFreezy/catalog-service/internal/pkg/grpc/gen/catalog/v1"
 	"github.com/rs/zerolog/log"
 	"github.com/urfave/cli/v2"
 )
 
-// chErrorsBufferSize lets asynchronous processors report errors without
-// blocking when they produce them faster than they are logged.
 const chErrorsBufferSize = 4096
 
-// Builder encapsulates the whole application-assembly logic: it holds every
-// component and exposes Build* methods that initialize them in the right order,
-// accumulating the first initialization error in b.err.
 type Builder struct {
 	cCtx     *cli.Context
 	ctx      context.Context
@@ -50,9 +49,10 @@ type Builder struct {
 	categoryService service.Category
 	productService  service.Product
 
-	healthHandler   rhandler.Health
-	categoryHandler rhandler.Category
-	productHandler  rhandler.Product
+	healthHandler    rhandler.Health
+	categoryHandler  rhandler.Category
+	productHandler   rhandler.Product
+	catalogV1Handler catalogv1.CatalogServiceServer
 
 	processors []processor.Processor
 }
@@ -74,7 +74,6 @@ func NewBuilder(cCtx *cli.Context) *Builder {
 	go b.waitForSignal(sig, cancelFunc)
 	go b.printErrors()
 
-	// Health Handler has no dependencies, so it is created right away.
 	b.healthHandler = rhealth.NewHandler()
 
 	return &b
@@ -92,8 +91,6 @@ func (b *Builder) BuildConfigSimple(injectors ...func(c *config.Config)) {
 	})
 }
 
-// Run starts all prepared processor.Processor and waits until they all
-// are completed or an interrupt signal is received from the OS.
 func (b *Builder) Run() {
 	if b.err != nil {
 		log.Fatal().Err(b.err).Msg("Failed to initialize application")
@@ -108,10 +105,6 @@ func (b *Builder) Run() {
 
 	b.wg.Wait()
 }
-
-////////////////////////////////////////////////////////////////////////////////
-///// REPOSITORY CONNECTIONS ///////////////////////////////////////////////////
-////////////////////////////////////////////////////////////////////////////////
 
 func (b *Builder) BuildRepoConnPostgres() {
 	b.exec(true, func(b *Builder) {
@@ -132,10 +125,6 @@ func (b *Builder) BuildRepoConnMigrator() {
 	})
 }
 
-////////////////////////////////////////////////////////////////////////////////
-///// REPOSITORIES /////////////////////////////////////////////////////////////
-////////////////////////////////////////////////////////////////////////////////
-
 func (b *Builder) BuildRepoCategory() {
 	b.exec(true, func(b *Builder) {
 		b.categoryRepo = pcategory.NewRepoFromPostgres(b.connPostgres)
@@ -147,10 +136,6 @@ func (b *Builder) BuildRepoProduct() {
 		b.productRepo = pproduct.NewRepoFromPostgres(b.connPostgres)
 	}, b.connPostgres)
 }
-
-////////////////////////////////////////////////////////////////////////////////
-///// SERVICES /////////////////////////////////////////////////////////////////
-////////////////////////////////////////////////////////////////////////////////
 
 func (b *Builder) BuildServiceCategory() {
 	b.exec(true, func(b *Builder) {
@@ -164,10 +149,6 @@ func (b *Builder) BuildServiceProduct() {
 	}, b.productRepo, b.categoryRepo)
 }
 
-////////////////////////////////////////////////////////////////////////////////
-///// HANDLERS /////////////////////////////////////////////////////////////////
-////////////////////////////////////////////////////////////////////////////////
-
 func (b *Builder) BuildHandlerHttpCategory() {
 	b.exec(true, func(b *Builder) {
 		b.categoryHandler = hcategory.NewHandler(b.categoryService)
@@ -180,9 +161,11 @@ func (b *Builder) BuildHandlerHttpProduct() {
 	}, b.productService)
 }
 
-////////////////////////////////////////////////////////////////////////////////
-///// PROCESSORS ///////////////////////////////////////////////////////////////
-////////////////////////////////////////////////////////////////////////////////
+func (b *Builder) BuildHandlerGrpcCatalogV1() {
+	b.exec(true, func(b *Builder) {
+		b.catalogV1Handler = ghcatalogv1.NewHandler(b.productService)
+	}, b.productService)
+}
 
 func (b *Builder) BuildProcHttp() {
 	b.exec(true, func(b *Builder) {
@@ -198,13 +181,18 @@ func (b *Builder) BuildProcHttp() {
 	}, b.categoryHandler, b.productHandler)
 }
 
-////////////////////////////////////////////////////////////////////////////////
-///// PRIVATE METHODS //////////////////////////////////////////////////////////
-////////////////////////////////////////////////////////////////////////////////
+func (b *Builder) BuildProcGrpc() {
+	b.exec(true, func(b *Builder) {
+		b.processors = append(b.processors, pgrpc.NewGRPC(b.catalogV1Handler, b.cfg.Processor.Grpc))
+	}, b.catalogV1Handler)
+}
 
-// waitForSignal blocks until the OS asks the application to stop and then
-// cancels the application context, which triggers graceful shutdown of every
-// running processor.
+func (b *Builder) BuildProcGateway() {
+	b.exec(true, func(b *Builder) {
+		b.processors = append(b.processors, pgateway.NewGateway(b.cfg.Processor.Gateway, b.cfg.Processor.Grpc))
+	})
+}
+
 func (b *Builder) waitForSignal(sig chan os.Signal, cancelFunc func()) {
 	var s = <-sig
 
@@ -213,7 +201,6 @@ func (b *Builder) waitForSignal(sig chan os.Signal, cancelFunc func()) {
 	cancelFunc()
 }
 
-// printErrors logs errors reported asynchronously by processors after start.
 func (b *Builder) printErrors() {
 	for err := range b.chErrors {
 		log.Error().Err(err).Msg("Asynchronous error occurred")
@@ -235,10 +222,6 @@ func (b *Builder) buildConfig(args config.LoadArgs, injectors []func(*config.Con
 	b.cfg = config.Root
 }
 
-// exec runs cb only when preCond holds, no previous error occurred, and every
-// dependency in requiredArgs is present (non-nil / non-zero). Otherwise it
-// records a descriptive error in b.err so that subsequent Build* calls and Run
-// short-circuit instead of operating on missing dependencies.
 func (b *Builder) exec(preCond bool, cb func(b *Builder), requiredArgs ...any) {
 	if !preCond || b.err != nil {
 		return
