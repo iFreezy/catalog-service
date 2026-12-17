@@ -31,6 +31,7 @@ func cmdWebServer(cCtx *cli.Context) error {
 
 	app.BuildConfig()
 	app.BuildRepoConnPostgres()
+	app.BuildRepoConnMigrator()
 
 	app.BuildRepoCategory()
 	app.BuildRepoProduct()
@@ -40,8 +41,11 @@ func cmdWebServer(cCtx *cli.Context) error {
 
 	app.BuildHandlerHttpCategory()
 	app.BuildHandlerHttpProduct()
+	app.BuildHandlerGrpcCatalogV1()
 
 	app.BuildProcHttp()
+	app.BuildProcGrpc()
+	app.BuildProcGateway()
 
 	app.Run()
 
